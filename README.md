@@ -55,6 +55,18 @@ batch.Write(3, []byte("third entry"))
 err = log.WriteBatch(batch)
 ```
 
+Atomic batch semantics:
+
+Each batch (including a single `Write`, which is a one-entry batch) is
+persisted as a checksum-framed atomic unit that may span segment files.
+The CRC-sealed trailer is the commit point. If the process crashes while a
+batch is being written — including during a segment switch or with a torn
+tail — reopening the log detects the incomplete frame and removes the whole
+batch. Previously committed entries and indexes are left untouched, and the
+log resumes accepting writes at the batch's original starting index. A batch
+whose sealed frame reached disk is retained in full. Recovery is idempotent,
+so repeated opens always yield the same result.
+
 Truncating:
 
 ```go

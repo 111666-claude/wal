@@ -279,6 +279,12 @@ func (l *Log) load() error {
 		}
 		l.segments[len(l.segments)-1].path = finalPath
 	}
+	// Recover atomic batch frames: remove any incomplete batch left by a
+	// crash so that reopening presents only fully committed batches. This may
+	// truncate/remove tail segments and shrink l.segments.
+	if err := l.recoverAtomicBatches(); err != nil {
+		return err
+	}
 	l.firstIndex = l.segments[0].index
 	// Open the last segment for appending
 	lseg := l.segments[len(l.segments)-1]
@@ -316,11 +322,13 @@ func (l *Log) Close() error {
 		}
 		return ErrClosed
 	}
-	if err := l.sfile.Sync(); err != nil {
-		return err
-	}
-	if err := l.sfile.Close(); err != nil {
-		return err
+	if l.sfile != nil {
+		if err := l.sfile.Sync(); err != nil {
+			return err
+		}
+		if err := l.sfile.Close(); err != nil {
+			return err
+		}
 	}
 	l.closed = true
 	if l.corrupt {
@@ -452,59 +460,6 @@ func (l *Log) WriteBatch(b *Batch) error {
 	return l.writeBatch(b)
 }
 
-func (l *Log) writeBatch(b *Batch) error {
-	// check that all indexes in batch are sane
-	for i := 0; i < len(b.entries); i++ {
-		if b.entries[i].index != l.lastIndex+uint64(i+1) {
-			return ErrOutOfOrder
-		}
-	}
-	// load the tail segment
-	s := l.segments[len(l.segments)-1]
-	if len(s.ebuf) > l.opts.SegmentSize {
-		// tail segment has reached capacity. Close it and create a new one.
-		if err := l.cycle(); err != nil {
-			return err
-		}
-		s = l.segments[len(l.segments)-1]
-	}
-
-	mark := len(s.ebuf)
-	datas := b.datas
-	for i := 0; i < len(b.entries); i++ {
-		data := datas[:b.entries[i].size]
-		var epos bpos
-		s.ebuf, epos = l.appendEntry(s.ebuf, b.entries[i].index, data)
-		s.epos = append(s.epos, epos)
-		if len(s.ebuf) >= l.opts.SegmentSize {
-			// segment has reached capacity, cycle now
-			if _, err := l.sfile.Write(s.ebuf[mark:]); err != nil {
-				return err
-			}
-			l.lastIndex = b.entries[i].index
-			if err := l.cycle(); err != nil {
-				return err
-			}
-			s = l.segments[len(l.segments)-1]
-			mark = 0
-		}
-		datas = datas[b.entries[i].size:]
-	}
-	if len(s.ebuf)-mark > 0 {
-		if _, err := l.sfile.Write(s.ebuf[mark:]); err != nil {
-			return err
-		}
-		l.lastIndex = b.entries[len(b.entries)-1].index
-	}
-	if !l.opts.NoSync {
-		if err := l.sfile.Sync(); err != nil {
-			return err
-		}
-	}
-	b.Clear()
-	return nil
-}
-
 // FirstIndex returns the index of the first entry in the log.
 // Returns zero when log has no entries.
 // When using the `AllowEmpty` option and when the log is empty, this will
@@ -563,7 +518,30 @@ func (l *Log) loadSegmentEntries(s *segment) error {
 	ebuf := data
 	var epos []bpos
 	var pos int
-	for exidx := s.index; len(data) > 0; exidx++ {
+	for len(data) > 0 {
+		// Batch frame header marker: skip the self-describing header. The
+		// frame's payload entries are parsed as ordinary records below.
+		if len(data) >= len(frameMagic) && bytes.Equal(data[:len(frameMagic)],
+			frameMagic[:]) {
+			n, herr := skipFrameHeader(data)
+			if herr != nil {
+				return ErrCorrupt
+			}
+			data = data[n:]
+			pos += n
+			continue
+		}
+		// Batch commit trailer marker (may start a segment when the frame
+		// header and earlier entries lived in the previous segment).
+		if len(data) >= len(trailerMagic) && bytes.Equal(data[:len(trailerMagic)],
+			trailerMagic[:]) {
+			if len(data) < 12 {
+				return ErrCorrupt
+			}
+			data = data[12:]
+			pos += 12
+			continue
+		}
 		var n int
 		if l.opts.LogFormat == JSON {
 			n, err = loadNextJSONEntry(data)
@@ -573,13 +551,34 @@ func (l *Log) loadSegmentEntries(s *segment) error {
 		if err != nil {
 			return err
 		}
-		data = data[n:]
 		epos = append(epos, bpos{pos, pos + n})
 		pos += n
+		data = data[n:]
 	}
 	s.ebuf = ebuf
 	s.epos = epos
 	return nil
+}
+
+// skipFrameHeader returns the total length of a frame header marker
+// (magic + version + start index uvarint + count uvarint) at the start of
+// data.
+func skipFrameHeader(data []byte) (int, error) {
+	n := len(frameMagic) + 1 // magic + version
+	if len(data) < n {
+		return 0, ErrCorrupt
+	}
+	_, k := binary.Uvarint(data[n:])
+	if k <= 0 {
+		return 0, ErrCorrupt
+	}
+	n += k
+	_, k = binary.Uvarint(data[n:])
+	if k <= 0 {
+		return 0, ErrCorrupt
+	}
+	n += k
+	return n, nil
 }
 
 func loadNextJSONEntry(data []byte) (n int, err error) {
@@ -795,8 +794,11 @@ func (l *Log) truncateFront(index uint64) (err error) {
 		if err != nil {
 			return err
 		}
-		epos := s.epos[index-s.index:]
-		ebuf = s.ebuf[epos[0].pos:]
+		// Rebuild the retained prefix from complete entry records only.
+		// This strips any batch frame markers that wrap the cut point, so
+		// the rewritten START segment is a plain entry stream.
+		lo := int(index - s.index)
+		ebuf = plainEntryBytes(s, lo, len(s.epos)-1)
 	}
 	// Create a START file contains the truncated segment.
 	startName := filepath.Join(l.path, segmentName(index)+".START")
@@ -857,6 +859,11 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	l.segments = append([]*segment{}, l.segments[segIdx:]...)
 	l.firstIndex = index
 	l.clearCache()
+	// Normalize any frame that straddles the truncation boundary so the
+	// retained log is a consistent plain entry stream.
+	if err = l.stripFrameMarkers(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -903,8 +910,10 @@ func (l *Log) truncateBack(index uint64) (err error) {
 		if err != nil {
 			return err
 		}
-		epos := s.epos[:index-s.index+1]
-		ebuf = s.ebuf[:epos[len(epos)-1].end]
+		// Rebuild the retained suffix from complete entry records only,
+		// stripping batch frame markers around the cut point.
+		hi := int(index - s.index)
+		ebuf = plainEntryBytes(s, 0, hi)
 	}
 	// Create an END file contains the truncated segment.
 	endName := filepath.Join(l.path, segmentName(s.index)+".END")
@@ -959,6 +968,11 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	l.lastIndex = index
 	l.clearCache()
 	if err = l.loadSegmentEntries(s); err != nil {
+		return err
+	}
+	// Normalize any frame that straddles the truncation boundary so the
+	// retained log is a consistent plain entry stream.
+	if err = l.stripFrameMarkers(); err != nil {
 		return err
 	}
 	return nil

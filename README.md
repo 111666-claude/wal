@@ -68,6 +68,42 @@ err = log.TruncateFront(350)
 err = log.TruncateBack(950)
 ```
 
+### Bounded-memory range reads
+
+Use a `RangeReader` to sequentially scan a large, fixed index range without
+loading whole segments into memory. The range and its underlying segment
+files are captured at creation time, so entries appended afterwards are not
+visible and data inside the range stays readable even if a concurrent
+`TruncateFront` (or `TruncateBack`) removes those entries from the log. The
+reader streams entries through a small reusable buffer, keeping its extra
+memory bounded regardless of the range size.
+
+```go
+// Fix the scan to entries 1..1000. Appends after this point are invisible,
+// and a front truncation during the scan cannot cause "not found" errors.
+reader, err := log.RangeReader(1, 1000)
+if err != nil {
+    panic(err)
+}
+defer reader.Close()
+
+for {
+    index, data, err := reader.Next()
+    if err == io.EOF {
+        break
+    }
+    if err != nil {
+        panic(err)
+    }
+    println(index, string(data))
+}
+```
+
+For cancellation, use `NextContext(ctx)`; a canceled context returns its
+error without consuming the entry, so the scan can resume at the same index.
+An empty range (reversed bounds, or a start beyond the current last index)
+returns a reader whose `Next` immediately yields `io.EOF`.
+
 
 
 ## Contact

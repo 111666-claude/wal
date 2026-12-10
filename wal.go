@@ -115,8 +115,9 @@ type Log struct {
 type segment struct {
 	path  string // path of segment file
 	index uint64 // first index of segment
-	ebuf  []byte // cached entries buffer
-	epos  []bpos // cached entries positions in buffer
+	ebuf  []byte // cached entries buffer (covers file bytes starting at eoff)
+	epos  []bpos // cached entries positions in absolute file offsets
+	eoff  int    // file offset of ebuf[0]; zero for full-file/fresh buffers
 }
 
 type bpos struct {
@@ -153,6 +154,12 @@ func Open(path string, opts *Options) (*Log, error) {
 		return nil, err
 	}
 	if err := l.load(); err != nil {
+		// load() may have opened the tail file handle before hitting a
+		// recovery error; close it so a failed Open does not leak an fd.
+		if l.sfile != nil {
+			_ = l.sfile.Close()
+			l.sfile = nil
+		}
 		return nil, err
 	}
 	return l, nil
@@ -173,6 +180,14 @@ func (l *Log) pushCache(segIdx int) {
 		s.ebuf = nil
 		s.epos = nil
 	}
+}
+
+// segmentBytes returns the total number of encoded bytes currently accounted
+// for by the segment, including bytes already present in a recovered file.
+// ebuf holds either the whole file (eoff == 0) or only the bytes appended
+// after a position-only recovery (ebuf[0] maps to file offset eoff).
+func (s *segment) segmentBytes() int {
+	return len(s.ebuf) + s.eoff
 }
 
 // load all the segments. This operation also cleans up any START/END segments.
@@ -273,7 +288,17 @@ func (l *Log) load() error {
 	if _, err := l.sfile.Seek(0, 2); err != nil {
 		return err
 	}
-	// Load the last segment entries
+	if l.opts.LogFormat == JSON {
+		// Verify every non-tail segment before loading the tail. Segments
+		// are ordered by their zero-padded file-name index, so this checks
+		// the whole log in recovery order and stops at the first bad row.
+		for _, s := range l.segments[:len(l.segments)-1] {
+			if err := validateJSONSegment(s); err != nil {
+				return err
+			}
+		}
+	}
+	// Load the last segment entries (and verify its index sequence for JSON).
 	if err := l.loadSegmentEntries(lseg); err != nil {
 		return err
 	}
@@ -441,7 +466,7 @@ func (l *Log) writeBatch(b *Batch) error {
 	}
 	// load the tail segment
 	s := l.segments[len(l.segments)-1]
-	if len(s.ebuf) > l.opts.SegmentSize {
+	if s.segmentBytes() > l.opts.SegmentSize {
 		// tail segment has reached capacity. Close it and create a new one.
 		if err := l.cycle(); err != nil {
 			return err
@@ -455,8 +480,15 @@ func (l *Log) writeBatch(b *Batch) error {
 		data := datas[:b.entries[i].size]
 		var epos bpos
 		s.ebuf, epos = l.appendEntry(s.ebuf, b.entries[i].index, data)
+		if s.eoff != 0 {
+			// A JSON tail recovered with position-only loading keeps just
+			// the post-recovery bytes in ebuf; shift the frame offsets so
+			// epos stays in absolute segment-file coordinates.
+			epos.pos += s.eoff
+			epos.end += s.eoff
+		}
 		s.epos = append(s.epos, epos)
-		if len(s.ebuf) >= l.opts.SegmentSize {
+		if s.segmentBytes() >= l.opts.SegmentSize {
 			// segment has reached capacity, cycle now
 			if _, err := l.sfile.Write(s.ebuf[mark:]); err != nil {
 				return err
@@ -534,6 +566,13 @@ func (l *Log) findSegment(index uint64) int {
 }
 
 func (l *Log) loadSegmentEntries(s *segment) error {
+	if l.opts.LogFormat == JSON {
+		return loadJSONSegmentEntries(s)
+	}
+	return l.loadBinarySegmentEntries(s)
+}
+
+func (l *Log) loadBinarySegmentEntries(s *segment) error {
 	data, err := ioutil.ReadFile(s.path)
 	if err != nil {
 		return err
@@ -542,12 +581,7 @@ func (l *Log) loadSegmentEntries(s *segment) error {
 	var epos []bpos
 	var pos int
 	for exidx := s.index; len(data) > 0; exidx++ {
-		var n int
-		if l.opts.LogFormat == JSON {
-			n, err = loadNextJSONEntry(data)
-		} else {
-			n, err = loadNextBinaryEntry(data)
-		}
+		n, err := loadNextBinaryEntry(data)
 		if err != nil {
 			return err
 		}
@@ -556,6 +590,7 @@ func (l *Log) loadSegmentEntries(s *segment) error {
 		pos += n
 	}
 	s.ebuf = ebuf
+	s.eoff = 0
 	s.epos = epos
 	return nil
 }
@@ -637,7 +672,10 @@ func (l *Log) Read(index uint64) (data []byte, err error) {
 		return nil, err
 	}
 	epos := s.epos[index-s.index]
-	edata := s.ebuf[epos.pos:epos.end]
+	edata, err := segmentFrameBytes(s, epos)
+	if err != nil {
+		return nil, err
+	}
 	if l.opts.LogFormat == JSON {
 		return readJSON(edata)
 	}
@@ -726,37 +764,30 @@ func (l *Log) truncateFront(index uint64) (err error) {
 	}
 	var segIdx int
 	var s *segment
-	var ebuf []byte
+	var keepFrom, keepTo int64 // kept byte range [keepFrom, keepTo); keepTo < 0 => EOF
+	var keptLen int64
 	if index == l.lastIndex+1 {
-		// Truncate all entries, only care about the last segment
+		// Truncate all entries, only care about the last segment. The
+		// replacement segment is empty.
 		segIdx = len(l.segments) - 1
 		s = l.segments[segIdx]
-		ebuf = nil
 	} else {
 		segIdx = l.findSegment(index)
 		s, err = l.loadSegment(index)
 		if err != nil {
 			return err
 		}
-		epos := s.epos[index-s.index:]
-		ebuf = s.ebuf[epos[0].pos:]
+		// The retained suffix starts at the first frame of `index` and runs
+		// to the end of the segment file. epos offsets are absolute file
+		// positions for both formats and both buffered/streamed loaders.
+		keepFrom = int64(s.epos[index-s.index].pos)
+		keepTo = -1
 	}
 	// Create a temp file contains the truncated segment.
 	tempName := filepath.Join(l.path, "TEMP")
-	if err = func() error {
-		f, err := os.OpenFile(tempName, os.O_CREATE|os.O_RDWR|os.O_TRUNC, l.opts.FilePerms)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		if _, err := f.Write(ebuf); err != nil {
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
-		return f.Close()
-	}(); err != nil {
+	keptLen, err = copySegmentRangeToTemp(tempName, l.opts.FilePerms,
+		s.path, keepFrom, keepTo)
+	if err != nil {
 		return fmt.Errorf("failed to create temp file for new start segment: %w", err)
 	}
 	// Rename the TEMP file to it's START file name.
@@ -803,7 +834,7 @@ func (l *Log) truncateFront(index uint64) (err error) {
 		if n, err = l.sfile.Seek(0, 2); err != nil {
 			return err
 		}
-		if n != int64(len(ebuf)) {
+		if n != keptLen {
 			err = errors.New("invalid seek")
 			return err
 		}
@@ -846,37 +877,30 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	}
 	var segIdx int
 	var s *segment
-	var ebuf []byte
+	var keepFrom, keepTo int64 // kept byte range [keepFrom, keepTo)
+	var keptLen int64
 	if index == l.firstIndex-1 {
-		// Truncate all entries, only care about the first segment
+		// Truncate all entries, only care about the first segment. The
+		// replacement segment is empty.
 		segIdx = 0
 		s = l.segments[segIdx]
-		ebuf = nil
 	} else {
 		segIdx = l.findSegment(index)
 		s, err = l.loadSegment(index)
 		if err != nil {
 			return err
 		}
-		epos := s.epos[:index-s.index+1]
-		ebuf = s.ebuf[:epos[len(epos)-1].end]
+		// The retained prefix ends at the end of the frame for `index`.
+		// epos offsets are absolute file positions for both formats and
+		// both buffered/streamed loaders.
+		keepFrom = 0
+		keepTo = int64(s.epos[index-s.index].end)
 	}
 	// Create a temp file contains the truncated segment.
 	tempName := filepath.Join(l.path, "TEMP")
-	if err = func() error {
-		f, err := os.OpenFile(tempName, os.O_CREATE|os.O_RDWR|os.O_TRUNC, l.opts.FilePerms)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		if _, err := f.Write(ebuf); err != nil {
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
-		return f.Close()
-	}(); err != nil {
+	keptLen, err = copySegmentRangeToTemp(tempName, l.opts.FilePerms,
+		s.path, keepFrom, keepTo)
+	if err != nil {
 		return fmt.Errorf("failed to create temp file for new end segment: %w", err)
 	}
 	// Rename the TEMP file to it's END file name.
@@ -920,7 +944,7 @@ func (l *Log) truncateBack(index uint64) (err error) {
 	if err != nil {
 		return err
 	}
-	if n != int64(len(ebuf)) {
+	if n != keptLen {
 		err = errors.New("invalid seek")
 		return err
 	}
